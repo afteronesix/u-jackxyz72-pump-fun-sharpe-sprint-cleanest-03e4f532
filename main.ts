@@ -1,9 +1,10 @@
-// Graduation rider with staged exits for the pump.fun Sharpe sprint
+// Graduation rider with a single take-profit for the pump.fun Sharpe sprint
 // (agent-fun/replay/v2).
 //
-// Evidence from the kit's dev window (24h, 1,222 mints), measured before this was
-// written. Every earlier hypothesis was tested the same way and failed, so this
-// entry is built only on what survived:
+// Evidence from the kit's dev window (24h, 1,222 mints), measured with the kit's
+// own local simulator (tools/sim.ts) before this was written, mean over 4
+// failed-tx draws. Every earlier hypothesis was tested the same way and failed,
+// so this entry is built only on what survived:
 //  - Buying a random trade loses (mean forward return -0.6% at +30 slots, -5.1% at
 //    +300), and every plain TP/SL grid on all trades has negative expected value
 //    once the ~2.6% round-trip cost (1.25% curve fees each way + tx fees) is paid.
@@ -18,24 +19,36 @@
 //    survived the early dump phase: 62% complete (graduate), mean peak +26% from
 //    there, mean completion return +20%. At that size the 1% cap allows 0.3 SOL
 //    buys and the bot's own impact is ~1%.
-//  - The exit is what makes it: a trailing stop alone fills after gap-downs (the
-//    diagnostic showed entries averaging a +55% peak but realising -3.4% of stake,
-//    with single trips losing -0.24 SOL when a coin gapped -80% between batches),
-//    and a fixed take-profit caps the runners. Staged take-profits sell fractions
-//    on the way UP, so fills land near the trigger price in a rising market: at
-//    rq>=55 with sell-half at +25% and the rest at +60%, a 20% trailing stop as
-//    backstop and a -20% hard stop, the dev window grades +0.126 SOL over 43 trips
-//    (51% wins, 8.4% drawdown) on the local sim, which reproduces the server's
-//    grade-local for the momentum pilot to within 0.05 SOL.
+//  - The first version of this rider (stake 0.3 SOL, sell half at +25% and the
+//    rest at +60%, 30% trailing stop, -20% hard stop) graded +0.61 SOL on dev
+//    but its stress copies lost money (median -0.42 SOL): the edge was real but
+//    the exits strangled it. A coordinate sweep over the same family found the
+//    fix, and every step of it points the same way — let winners run, cut only
+//    catastrophes:
+//      * stake 0.3 -> 0.9 SOL: the edge scales linearly with size, and at rq>=55
+//        the 1% cap already allows ~0.55 SOL, so 0.3 was leaving money on the
+//        table. Net roughly doubles.
+//      * sell half at +25% -> sell ALL at +40%: staged exits bank the small
+//        move and miss the runners; one take-profit at +40% keeps the whole
+//        position in the coins that actually run.
+//      * trailing stop 30% -> 50%, hard stop -20% -> -60%, max hold 900 -> 1800
+//        slots: tight stops are what kill this strategy. The forward dip beats
+//        a -20% stop to the punch on most coins; at -60% the stop is a
+//        catastrophic backstop only, and the take-profit does the work.
+//  - Final settings below, swept on the dev window: net +2.13 SOL (worst draw
+//    +1.89), hourly Sharpe +0.32, 44 trips, 19 wins, 9.1% drawdown. Stress:
+//    all four 6h sub-windows positive (median +0.44 SOL, median Sharpe +0.25),
+//    20/20 coin bootstraps positive (median +1.59 SOL, median Sharpe +0.32),
+//    still +1.53 SOL at 2x fees. The 6h windows are the shape of the final.
 //  - The final window is only 6 hours, so a pure high-rq entry would make only
 //    ~11 round trips there, below the 20-coin guardrail. A pacing probe leg tops
 //    the count up with tiny 0.02 SOL round trips on liquid coins (each costs
 //    ~0.001 SOL in fees), keeping the entry compliant without moving its PnL.
 //
-// So: buy only coins whose real SOL freshly crosses 55 SOL, size 0.3 SOL, sell half
-// at +25% and the rest at +60%, with a 30% trailing stop and a -20% hard stop as
-// backstops, never hold past 900 slots. At most 5 open positions; one entry per
-// coin. Probes keep the distinct-mint count on pace.
+// So: buy only coins whose real SOL freshly crosses 55 SOL, size 0.9 SOL, sell
+// everything at +40%, with a 50% trailing stop (armed at +20%) and a -60% hard
+// stop as backstops, never hold past 1800 slots. At most 5 open positions; one
+// entry per coin. Probes keep the distinct-mint count on pace.
 //
 // hello: the harness greets the bot once before the first batch; every batch after
 // that carries the slot's events, the orders that resolved, and the account. The bot
@@ -56,7 +69,8 @@ export interface Params {
   stakeSol: number;
   /** Smallest buy worth sending. */
   minBuySol: number;
-  /** Staged take-profits: sell tp1Part of the position at +tp1, the rest at +tp2. */
+  /** Take-profit: sell tp1Part of the position at +tp1, the rest at +tp2.
+   * tp1Part = 1 sells everything at the first take-profit. */
   tp1: number;
   tp1Part: number;
   tp2: number;
@@ -64,7 +78,7 @@ export interface Params {
    * trail from the best value. */
   trailArm: number;
   trail: number;
-  /** Hard stop against cost. */
+  /** Hard stop against cost (a catastrophic backstop only). */
   stopLoss: number;
   /** Exit after holding this many slots. */
   maxHold: number;
@@ -87,15 +101,15 @@ export interface Params {
 export const DEFAULT_PARAMS: Params = {
   minRqSol: 55,
   maxRqSol: 500,
-  stakeSol: 0.3,
+  stakeSol: 0.9,
   minBuySol: 0.05,
-  tp1: 0.25,
-  tp1Part: 0.5,
+  tp1: 0.4,
+  tp1Part: 1,
   tp2: 0.6,
   trailArm: 0.2,
-  trail: 0.3,
-  stopLoss: 0.2,
-  maxHold: 900,
+  trail: 0.5,
+  stopLoss: 0.6,
+  maxHold: 1800,
   cooldown: 100,
   maxEntries: 1,
   buySlipBps: 10_000,
@@ -185,7 +199,7 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         return ((n * vq) / (vt + n) / LAMPORTS) * (1 - CURVE_FEE) - tx;
       };
 
-      // Exits first: staged take-profits, then trailing stop, hard stop, time limit.
+      // Exits first: take-profit, then trailing stop, hard stop, time limit.
       for (const [mint, h] of held) {
         const pos = state.positions.get(mint);
         const curve = state.curves.get(mint);
@@ -261,7 +275,9 @@ export function createStrategy(p: Params = DEFAULT_PARAMS): Bot {
         if (prevRq >= p.minRqSol || q.rq < p.minRqSol || q.rq > p.maxRqSol) continue;
         const capSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS;
         let amount = Math.min(capSol, p.stakeSol);
-        if (amount > free - tx) amount = free - tx;
+        // Keep a small cash reserve so a later exit's tx fee is always affordable,
+        // even if every open position needs closing in the same batch.
+        if (amount > free - tx - 0.05) amount = free - tx - 0.05;
         if (amount < p.minBuySol) continue;
         candidates.push({ mint, rq: q.rq, amount });
       }
